@@ -11,7 +11,7 @@
 use std::{
     env,
     fs::{self, File, OpenOptions},
-    io::{self, IsTerminal, Read, Seek, Write},
+    io::{self, Read, Seek, Write},
     path::PathBuf,
     sync::Mutex,
     thread,
@@ -77,20 +77,60 @@ pub fn limits(agent: &Agent, server: &str) -> Option<Limits> {
     })
 }
 
-/// From here on, Ctrl+C cancels the upload on the server and deletes a temporary file before
-/// `ml` exits. Best effort: if something else watches Ctrl+C already, an upload waits out its
-/// hour on the server.
+/// From here on, Ctrl+C (or SIGTERM, or a closed terminal) cancels the upload on the server and
+/// deletes a temporary file, then `ml` ends just as it did before anything watched for it: killed
+/// by that same signal, so the shell prints its new line and a script running `ml` stops too.
+/// Signals `ml` was started ignoring (`nohup`, `&` in a script) stay ignored, and a second Ctrl+C
+/// during the clean-up ends `ml` at once. Best effort: if the signals can't be watched, an upload
+/// waits out its hour on the server.
+#[cfg(unix)]
+pub fn watch_ctrl_c() {
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    let watched: Vec<_> = [SIGINT, SIGTERM, SIGHUP].into_iter().filter(|&s| !ignored(s)).collect();
+    let Ok(mut signals) = signal_hook::iterator::Signals::new(&watched) else {
+        return;
+    };
+    thread::spawn(move || {
+        if let Some(signal) = signals.forever().next() {
+            for &s in &watched {
+                // SAFETY: plain libc call with constant arguments, putting back the default action.
+                unsafe { libc::signal(s, libc::SIG_DFL) };
+            }
+            clean_up();
+            // SAFETY: as above; the default action of each watched signal ends the process.
+            unsafe { libc::raise(signal) };
+            std::process::exit(128 + signal);
+        }
+    });
+}
+
+/// Whether `ml` was started with `signal` ignored, as `nohup` does with SIGHUP.
+#[cfg(unix)]
+fn ignored(signal: libc::c_int) -> bool {
+    // SAFETY: reads the current action into a zeroed struct and changes nothing (no new action).
+    unsafe {
+        let mut current: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(signal, std::ptr::null(), &mut current) == 0 && current.sa_sigaction == libc::SIG_IGN
+    }
+}
+
+/// Windows: as on Unix, ending with STATUS_CONTROL_C_EXIT, as Windows ends a process on Ctrl+C.
+#[cfg(windows)]
 pub fn watch_ctrl_c() {
     let _ = ctrlc::set_handler(|| {
-        eprintln!();
-        if let Some((server, id)) = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            cancel(&agent(), &server, &id);
-        }
-        if let Some(path) = TEMP.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = fs::remove_file(path);
-        }
-        std::process::exit(130);
+        clean_up();
+        std::process::exit(0xC000_013Au32 as i32);
     });
+}
+
+/// Cancels the upload under way and deletes the temporary file, if there are any.
+fn clean_up() {
+    if let Some((server, id)) = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        cancel(&agent(), &server, &id);
+    }
+    if let Some(path) = TEMP.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = fs::remove_file(path);
+    }
 }
 
 /// An upload in parts on the server. Unless it's [`finished`](Upload::finished), dropping it
@@ -128,9 +168,8 @@ impl<'a> Upload<'a> {
         })
     }
 
-    /// Sends all of `body`, `part` bytes at a time, showing progress on a terminal.
+    /// Sends all of `body`, `part` bytes at a time, quietly, as an upload in one request does.
     pub fn send(&self, body: &mut dyn Read, part: u64) -> Result<()> {
-        let progress = io::stderr().is_terminal();
         let mut buf = vec![0; part as usize];
         let mut at = 0u64;
         loop {
@@ -140,12 +179,6 @@ impl<'a> Upload<'a> {
             }
             self.put(at, &buf[..n])?;
             at += n as u64;
-            if progress {
-                eprint!("\rUploading… {}%", at * 100 / self.size.max(1));
-            }
-        }
-        if progress {
-            eprint!("\r{:20}\r", "");
         }
         if at != self.size {
             return Err("the file changed while it was uploading".into());
@@ -240,8 +273,15 @@ impl Drop for Upload<'_> {
     }
 }
 
+/// Deletes an upload on the server, giving up after two seconds so neither an error nor Ctrl+C
+/// waits on it: the server deletes it within the hour anyway.
 fn cancel(agent: &Agent, server: &str, id: &str) {
-    let _ = agent.delete(format!("{server}/parts/{id}")).call();
+    let _ = agent
+        .delete(format!("{server}/parts/{id}"))
+        .config()
+        .timeout_global(Some(Duration::from_secs(2)))
+        .build()
+        .call();
 }
 
 /// Failures that may well go away: the server or a proxy not answering, or too busy.
@@ -288,7 +328,8 @@ pub fn spool(mut source: Box<dyn Read>, limit: u64, max_mb: u64) -> Result<(Box<
     })()
     .map_err(|e| format!("cannot keep stdin in {}: {e}", temp.path.display()))?;
     if copied > max {
-        return Err(format!("stdin is over the server's {max_mb} MB limit"));
+        // What the server says about a file that's too big.
+        return Err(format!("File exceeds {max_mb} MB limit"));
     }
     Ok((Box::new(temp), copied))
 }
@@ -347,7 +388,7 @@ mod tests {
         // Too much is refused and leaves nothing behind. (One test: `TEMP` is shared.)
         let big = io::repeat(1).take(1024 * 1024 + 1);
         let err = spool(Box::new(big), 10, 1).err().unwrap();
-        assert!(err.contains("over the server's 1 MB limit"), "{err}");
+        assert_eq!(err, "File exceeds 1 MB limit");
         assert!(TEMP.lock().unwrap().is_none());
     }
 }

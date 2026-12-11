@@ -345,8 +345,7 @@ fn agent() -> Agent {
         .into()
 }
 
-/// Turns a non-2xx response into the server's `{"error": ...}` message, or says what went wrong on
-/// the way when the answer isn't the server's (a proxy's error page).
+/// Turns a non-2xx response into the server's `{"error": ...}` message.
 fn check(mut res: Response<ureq::Body>) -> Result<Response<ureq::Body>> {
     if res.status().is_success() {
         return Ok(res);
@@ -354,9 +353,6 @@ fn check(mut res: Response<ureq::Body>) -> Result<Response<ureq::Body>> {
     let status = res.status();
     match res.body_mut().read_json::<ApiError>() {
         Ok(e) => Err(e.error),
-        Err(_) if status == 413 => Err(format!(
-            "too large for the connection to the server (server answered {status})"
-        )),
         Err(_) => Err(format!("server answered {status}")),
     }
 }
