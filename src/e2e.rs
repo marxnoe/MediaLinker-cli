@@ -59,6 +59,14 @@ impl SecretKey {
     }
 }
 
+/// How big the ciphertext of `header` and `content` bytes of content comes out: the magic, the
+/// plaintext (header length, header, content) and a tag per chunk.
+pub fn sealed_size(header: &Header, content: u64) -> u64 {
+    let json = serde_json::to_vec(header).expect("header is plain JSON");
+    let plain = 4 + json.len() as u64 + content;
+    MAGIC.len() as u64 + plain + plain.div_ceil(CHUNK as u64) * TAG as u64
+}
+
 /// Seals a small message in one go.
 pub fn seal(key: &SecretKey, kind: &str, content: Vec<u8>) -> Vec<u8> {
     let header = Header {
