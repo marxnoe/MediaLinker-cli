@@ -608,14 +608,17 @@ fn upload(server: &str, endpoint: &str, query: &str, payload: Payload, key: Opti
         None => plain,
     };
     // Only a file that may be too big for one request asks whether the server takes parts.
-    let agent = parts::agent();
-    let part = match size {
+    let parts_agent = parts::agent();
+    let limits = match size {
         Some(s) if sent(s) <= parts::PART_BYTES => None,
-        _ => parts::part_bytes(&agent, server),
+        _ => parts::limits(&parts_agent, server),
     };
-    let (reader, size) = match (part, size) {
-        (Some(part), None) => {
-            let (reader, size) = parts::spool(reader, part)?;
+    if limits.is_some() {
+        parts::watch_ctrl_c();
+    }
+    let (reader, size) = match (limits, size) {
+        (Some(limits), None) => {
+            let (reader, size) = parts::spool(reader, limits.part, limits.max_mb)?;
             (reader, Some(size))
         }
         _ => (reader, size),
@@ -624,13 +627,13 @@ fn upload(server: &str, endpoint: &str, query: &str, payload: Payload, key: Opti
         (Some(key), Some(header)) => Box::new(Encryptor::new(key, header, reader)),
         _ => reader,
     };
-    match (part, size) {
-        (Some(part), Some(size)) if sent(size) > part => {
+    match (limits, size) {
+        (Some(limits), Some(size)) if sent(size) > limits.part => {
             let shown = if key.is_some() { "encrypted.bin" } else { &name };
-            let upload = parts::Upload::start(&agent, server, endpoint, shown, sent(size))?;
-            upload.send(&mut body, part)?;
+            let upload = parts::Upload::start(&parts_agent, server, endpoint, shown, sent(size), key.is_some())?;
+            upload.send(&mut body, limits.part)?;
             let head = format!("Content-Disposition: form-data; name=\"parts\"\r\n\r\n{}", upload.id);
-            let created = post_multipart(&agent, server, &path, &head, Box::new(io::empty()))?;
+            let created = post_multipart(&parts_agent, server, &path, &head, Box::new(io::empty()))?;
             upload.finished();
             Ok(created)
         }
@@ -644,7 +647,8 @@ fn upload(server: &str, endpoint: &str, query: &str, payload: Payload, key: Opti
                     quote(&name)
                 )
             };
-            post_multipart(&agent, server, &path, &head, body)
+            // No timeouts here, as before: a proxy may take its time passing a big file on.
+            post_multipart(&agent(), server, &path, &head, body)
         }
     }
 }
