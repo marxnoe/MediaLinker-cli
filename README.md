@@ -108,6 +108,12 @@ In a terminal, `ml send` also prints a QR code and a link to the receive page, s
 share straight away. `--no-qr` leaves the QR code out; nothing extra is printed when stderr is not a
 terminal, so `CODE=$(ml send file)` stays clean.
 
+Big files (over 32 MB) go up in parts, so a proxy that caps requests at 100 MB, like Cloudflare in
+front of medialinker.noecore.com, doesn't stop them. A part that doesn't make it is sent again
+from where the server got to, and Ctrl+C cancels the upload on the server too. Piped input that
+big is kept in a temporary file first, since the server needs to know the size up front. Servers
+without uploads in parts get the whole file in one request, as before.
+
 ## End-to-end encryption
 
 Encryption is off unless you ask for it, and it's for direct links only. With `--encrypt` (`-e`),

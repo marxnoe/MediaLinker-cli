@@ -2,6 +2,7 @@
 
 mod clip;
 mod e2e;
+mod parts;
 mod public;
 
 use std::{
@@ -344,7 +345,8 @@ fn agent() -> Agent {
         .into()
 }
 
-/// Turns a non-2xx response into the server's `{"error": ...}` message.
+/// Turns a non-2xx response into the server's `{"error": ...}` message, or says what went wrong on
+/// the way when the answer isn't the server's (a proxy's error page).
 fn check(mut res: Response<ureq::Body>) -> Result<Response<ureq::Body>> {
     if res.status().is_success() {
         return Ok(res);
@@ -352,6 +354,9 @@ fn check(mut res: Response<ureq::Body>) -> Result<Response<ureq::Body>> {
     let status = res.status();
     match res.body_mut().read_json::<ApiError>() {
         Ok(e) => Err(e.error),
+        Err(_) if status == 413 => Err(format!(
+            "too large for the connection to the server (server answered {status})"
+        )),
         Err(_) => Err(format!("server answered {status}")),
     }
 }
@@ -362,7 +367,12 @@ fn net_err(server: &str) -> impl Fn(ureq::Error) -> String + '_ {
 
 enum Payload {
     Text(String),
-    File { name: String, reader: Box<dyn Read> },
+    /// `size` is `None` for piped input.
+    File {
+        name: String,
+        reader: Box<dyn Read>,
+        size: Option<u64>,
+    },
 }
 
 fn read_stdin(name: Option<String>) -> Result<Payload> {
@@ -371,6 +381,7 @@ fn read_stdin(name: Option<String>) -> Result<Payload> {
         return Ok(Payload::File {
             name,
             reader: Box::new(stdin),
+            size: None,
         });
     }
     let mut text = String::new();
@@ -394,6 +405,7 @@ fn payload(input: Vec<String>, text: bool, name: Option<String>) -> Result<Paylo
     let path = Path::new(&joined);
     if !text && input.len() == 1 && path.is_file() {
         let file = File::open(path).map_err(|e| format!("cannot open {joined}: {e}"))?;
+        let size = file.metadata().map(|m| m.len()).ok();
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -401,6 +413,7 @@ fn payload(input: Vec<String>, text: bool, name: Option<String>) -> Result<Paylo
         return Ok(Payload::File {
             name,
             reader: Box::new(file),
+            size,
         });
     }
     Ok(Payload::Text(joined))
@@ -448,7 +461,7 @@ fn send(server: &str, a: SendArgs) -> Result<()> {
         query.push_str("&burn=1");
     }
     let endpoint = if as_link { "upload" } else { "share" };
-    let created = upload(server, &format!("{endpoint}?{query}"), payload, key.as_ref()).map_err(|e| {
+    let created = upload(server, endpoint, &query, payload, key.as_ref()).map_err(|e| {
         if as_link && key.is_none() && e.starts_with("Unsupported file type") {
             format!("{e}: plain direct links only take images, audio, video and text; add -e or leave out --link")
         } else {
@@ -524,7 +537,7 @@ fn shorten(link: &str) -> Result<String> {
 /// they have their own ID and page.
 fn public(server: &str, input: Vec<String>, text: bool, name: Option<String>, qr: bool) -> Result<()> {
     let payload = payload(input, text, name)?;
-    let created = upload(server, "public", payload, None).map_err(|e| {
+    let created = upload(server, "public", "", payload, None).map_err(|e| {
         if e.ends_with(" 405 Method Not Allowed") {
             format!("{server} is older than this ml and takes public posts only from ml 0.9 or older")
         } else {
@@ -548,53 +561,101 @@ fn show_link(link: &str, qr: bool) {
     eprintln!("Open {link}");
 }
 
-/// Uploads to `{server}/{path}` (with its query) as multipart, encrypting first if there is a key.
-fn upload(server: &str, path: &str, payload: Payload, key: Option<&SecretKey>) -> Result<Created> {
-    let boundary = format!("ml-{:016x}{:016x}", rand_u64(), rand_u64());
-    if let Payload::Text(t) = &payload
-        && t.trim().is_empty()
-    {
-        return Err("text is empty".into());
-    }
-    let (head, body): (String, Box<dyn Read>) = match (payload, key) {
-        (Payload::Text(t), Some(key)) => {
-            if t.len() > MAX_TEXT_BYTES {
-                return Err("text exceeds the 1 MB limit".into());
-            }
-            let header = Header {
-                kind: "text".into(),
-                name: None,
-                mime: None,
-            };
-            let content = Box::new(io::Cursor::new(t.into_bytes()));
-            (encrypted_head(), Box::new(Encryptor::new(key, &header, content)))
-        }
-        (Payload::File { name, reader }, Some(key)) => {
-            let header = Header {
-                kind: "file".into(),
-                name: Some(name),
-                mime: None,
-            };
-            (encrypted_head(), Box::new(Encryptor::new(key, &header, reader)))
-        }
-        (Payload::Text(t), None) => (
-            "Content-Disposition: form-data; name=\"text\"\r\n\r\n".into(),
-            Box::new(io::Cursor::new(t.into_bytes())),
-        ),
-        (Payload::File { name, reader }, None) => (
-            format!(
-                "Content-Disposition: form-data; name=\"file\"; filename=\"{}\"\r\n\
-                 Content-Type: application/octet-stream\r\n\r\n",
-                quote(&name)
-            ),
-            reader,
-        ),
+/// Uploads to `{server}/{endpoint}?{query}` as multipart, encrypting first if there is a key. A
+/// file too big for one request goes in parts when the server takes them (see `parts`); the
+/// endpoint is also what the upload becomes there (`upload`, `share` or `public`).
+fn upload(server: &str, endpoint: &str, query: &str, payload: Payload, key: Option<&SecretKey>) -> Result<Created> {
+    let path = if query.is_empty() {
+        endpoint.to_string()
+    } else {
+        format!("{endpoint}?{query}")
     };
+    let (name, reader, size) = match payload {
+        Payload::Text(t) => {
+            if t.trim().is_empty() {
+                return Err("text is empty".into());
+            }
+            let (head, body): (String, Box<dyn Read>) = match key {
+                Some(key) => {
+                    if t.len() > MAX_TEXT_BYTES {
+                        return Err("text exceeds the 1 MB limit".into());
+                    }
+                    let header = Header {
+                        kind: "text".into(),
+                        name: None,
+                        mime: None,
+                    };
+                    let content = Box::new(io::Cursor::new(t.into_bytes()));
+                    (encrypted_head(), Box::new(Encryptor::new(key, &header, content)))
+                }
+                None => (
+                    "Content-Disposition: form-data; name=\"text\"\r\n\r\n".into(),
+                    Box::new(io::Cursor::new(t.into_bytes())),
+                ),
+            };
+            return post_multipart(&agent(), server, &path, &head, body);
+        }
+        Payload::File { name, reader, size } => (name, reader, size),
+    };
+    let header = key.map(|_| Header {
+        kind: "file".into(),
+        name: Some(name.clone()),
+        mime: None,
+    });
+    // What goes over the wire for `plain` bytes of file.
+    let sent = |plain: u64| match &header {
+        Some(h) => e2e::sealed_size(h, plain),
+        None => plain,
+    };
+    // Only a file that may be too big for one request asks whether the server takes parts.
+    let agent = parts::agent();
+    let part = match size {
+        Some(s) if sent(s) <= parts::PART_BYTES => None,
+        _ => parts::part_bytes(&agent, server),
+    };
+    let (reader, size) = match (part, size) {
+        (Some(part), None) => {
+            let (reader, size) = parts::spool(reader, part)?;
+            (reader, Some(size))
+        }
+        _ => (reader, size),
+    };
+    let mut body: Box<dyn Read> = match (key, &header) {
+        (Some(key), Some(header)) => Box::new(Encryptor::new(key, header, reader)),
+        _ => reader,
+    };
+    match (part, size) {
+        (Some(part), Some(size)) if sent(size) > part => {
+            let shown = if key.is_some() { "encrypted.bin" } else { &name };
+            let upload = parts::Upload::start(&agent, server, endpoint, shown, sent(size))?;
+            upload.send(&mut body, part)?;
+            let head = format!("Content-Disposition: form-data; name=\"parts\"\r\n\r\n{}", upload.id);
+            let created = post_multipart(&agent, server, &path, &head, Box::new(io::empty()))?;
+            upload.finished();
+            Ok(created)
+        }
+        _ => {
+            let head = if key.is_some() {
+                encrypted_head()
+            } else {
+                format!(
+                    "Content-Disposition: form-data; name=\"file\"; filename=\"{}\"\r\n\
+                     Content-Type: application/octet-stream\r\n\r\n",
+                    quote(&name)
+                )
+            };
+            post_multipart(&agent, server, &path, &head, body)
+        }
+    }
+}
+
+/// Posts one multipart field, `head` (its headers and blank line) followed by `body`.
+fn post_multipart(agent: &Agent, server: &str, path: &str, head: &str, body: Box<dyn Read>) -> Result<Created> {
+    let boundary = format!("ml-{:016x}{:016x}", rand_u64(), rand_u64());
     let mut multipart = io::Cursor::new(format!("--{boundary}\r\n{head}"))
         .chain(body)
         .chain(io::Cursor::new(format!("\r\n--{boundary}--\r\n")));
-
-    let res = agent()
+    let res = agent
         .post(format!("{server}/{path}"))
         .header("Content-Type", format!("multipart/form-data; boundary={boundary}"))
         .send(SendBody::from_reader(&mut multipart))
