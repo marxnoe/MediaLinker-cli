@@ -176,11 +176,13 @@ impl<'a> Upload<'a> {
             let mut there = None;
             let error = match sent {
                 Ok(mut res) if res.status().is_success() => match res.body_mut().read_json::<Arrived>() {
-                    Ok(a) if (at..=end).contains(&a.received) => {
+                    Ok(a) if a.received > received && a.received <= end => {
                         received = a.received;
                         failures = 0;
                         continue;
                     }
+                    // Taken, but nothing arrived (a proxy lost the body): try again, not for ever.
+                    Ok(a) if a.received == received => "the server got none of the part".into(),
                     Ok(_) => return Err("the upload got out of step with the server; try again".into()),
                     Err(e) => format!("unexpected answer from server: {e}"),
                 },
